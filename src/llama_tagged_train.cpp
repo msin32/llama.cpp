@@ -133,24 +133,47 @@ std::string option_value(const std::vector<std::string> & arguments, const std::
     return "";
 }
 
+bool same_saved_option(const std::vector<std::string> & saved,
+                       const std::string & option, const std::string & value) {
+    for (std::size_t i = 1; i < saved.size(); ++i) {
+        if (saved[i] != option) continue;
+        if (value.empty()) return true;
+        if (i + 1 < saved.size() && saved[i + 1] == value) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> resume_arguments(
         const TrainingControls & controls,
         const std::vector<std::string> & supplied,
         const tagged_training::RunPosition & position) {
-    std::string output;
-    for (std::size_t i = 1; i < supplied.size(); ++i) {
-        if (supplied[i] == "-h" || supplied[i] == "--help" || supplied[i] == "--usage") continue;
-        if (!output_option(supplied[i]) || i + 1 >= supplied.size()) {
-            throw std::invalid_argument(
-                "resume does not accept training-option overrides; only --output, --max-rows, and --checkpoint-every are allowed");
-        }
-        output = supplied[++i];
-    }
+    if (supplied.empty()) throw std::runtime_error("missing executable argument");
     const std::filesystem::path run(controls.resume_dir);
     auto arguments = tagged_training::decode_arguments(
         tagged_training::read_text_file((run / "arguments.hex").string()));
-    if (supplied.empty()) throw std::runtime_error("missing executable argument");
+
+    std::string output;
+    for (std::size_t i = 1; i < supplied.size(); ++i) {
+        const std::string option = supplied[i];
+        if (option == "-h" || option == "--help" || option == "--usage") continue;
+        if (output_option(option)) {
+            if (i + 1 >= supplied.size()) throw std::invalid_argument("--output requires a value");
+            output = supplied[++i];
+            continue;
+        }
+        const bool has_value = i + 1 < supplied.size() &&
+                               !supplied[i + 1].empty() && supplied[i + 1][0] != '-';
+        const std::string value = has_value ? supplied[i + 1] : std::string();
+        if (same_saved_option(arguments, option, value)) {
+            if (has_value) ++i;
+            continue;
+        }
+        throw std::invalid_argument(
+            "resume cannot change " + option + "; use a fresh --run-dir for a different configuration");
+    }
+
     arguments.insert(arguments.begin(), supplied[0]);
+
     const std::string model = (run / position.model).string();
     const std::string data = (run / "training.segments").string();
     if (output.empty()) output = option_value(arguments, "--output", "-o");
@@ -346,10 +369,11 @@ void compare_configuration(
     for (const auto & property : expected) {
         const auto found = actual.find(property.first);
         if (found == actual.end() || found->second != property.second) {
-            throw std::runtime_error("resume configuration mismatch for " + property.first);
+            throw std::runtime_error("resume configuration mismatch for " + property.first +
+                                     "; use a fresh --run-dir");
         }
     }
-    throw std::runtime_error("resume configuration has unknown or missing properties");
+    throw std::runtime_error("resume configuration has unknown or missing properties; use a fresh --run-dir");
 }
 
 std::string generation_name(const char * prefix, const char * suffix, int64_t generation) {
@@ -414,6 +438,25 @@ void validate_position(const tagged_training::RunPosition & position, int64_t wi
     }
 }
 
+bool resumable_run(const std::string & directory) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path run(directory);
+    if (!fs::is_directory(run, ec) || ec) return false;
+    for (const char * required : {"config.txt", "arguments.hex", "training.segments"}) {
+        if (!fs::exists(run / required, ec) || ec) return false;
+    }
+    try {
+        const auto position = tagged_training::read_run_position(directory);
+        if (position.model.empty() || position.optimizer.empty()) return false;
+        if (!fs::exists(run / position.model, ec) || ec) return false;
+        if (!fs::exists(run / position.optimizer, ec) || ec) return false;
+    } catch (const std::exception &) {
+        return false;
+    }
+    return true;
+}
+
 int run(int argc, char ** argv) {
     TrainingControls controls;
     std::vector<std::string> kept_arguments = parse_controls(argc, argv, controls);
@@ -422,12 +465,39 @@ int run(int argc, char ** argv) {
             return argument == "-h" || argument == "--help" || argument == "--usage";
         });
     if (wants_help) print_training_controls_help();
+
+    if (!controls.run_dir.empty() && !controls.resume_dir.empty()) {
+        throw std::invalid_argument("use only one of --run-dir and --resume");
+    }
+
+    if (controls.resume_dir.empty() && !wants_help) {
+        std::string candidate = controls.run_dir;
+        if (candidate.empty()) {
+            const std::string output = option_value(kept_arguments, "--output", "-o");
+            if (!output.empty()) candidate = output + ".run";
+        }
+        if (!candidate.empty() && resumable_run(candidate)) {
+            if (controls.train_epochs > 0) {
+                const auto saved = tagged_training::read_properties(
+                    (std::filesystem::path(candidate) / "config.txt").string());
+                const auto found = saved.find("epochs");
+                if (found == saved.end() ||
+                    found->second != std::to_string(controls.train_epochs)) {
+                    throw std::invalid_argument(
+                        "existing run " + candidate + " was configured for a different epoch count; "
+                        "use a fresh --run-dir to change it");
+                }
+                controls.train_epochs = 0;
+            }
+            LOG_INF("adopting existing run %s\n", candidate.c_str());
+            controls.resume_dir = candidate;
+            controls.run_dir.clear();
+        }
+    }
+
     if (controls.train_epochs > 0 && controls.resume_dir.empty()) {
         kept_arguments.push_back("--epochs");
         kept_arguments.push_back(std::to_string(controls.train_epochs));
-    }
-    if (!controls.run_dir.empty() && !controls.resume_dir.empty()) {
-        throw std::invalid_argument("use only one of --run-dir and --resume");
     }
     if (!controls.resume_dir.empty() && controls.train_epochs > 0) {
         throw std::invalid_argument("cannot change epochs on resume");
